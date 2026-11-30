@@ -757,8 +757,11 @@
   var _accelBase = '';
   var _accelAvailable = false;
   var _accelProbeAt = 0;
+  var _accelProbePromise = null;
   // 可用性缓存只保留 2 分钟：离开校园网/切换网络后尽快重新探测。
   var _ACCEL_CACHE_TTL = 2 * 60 * 1000;
+  // 首次探测可能触发浏览器的“本地网络访问”授权提示，给用户留出决策时间。
+  var _ACCEL_PROBE_TIMEOUT = 10000;
 
   // Chrome Private Network Access 要求发起方为安全上下文（HTTPS 或 localhost）。
   // 从 http://<公网域名> 探测私网地址会被浏览器直接拦截，因此直接视为不可用，
@@ -795,7 +798,7 @@
     return _accelConfigPromise;
   }
 
-  function probeAccelerator(force) {
+  function probeAccelerator(force, timeoutMs) {
     return loadAcceleratorConfig().then(function(config) {
       if (!config || !config.enabled || !_accelBase) {
         _accelAvailable = false;
@@ -811,11 +814,15 @@
         return true;
       }
       var controller = new AbortController();
-      var timer = setTimeout(function() { controller.abort(); }, 1500);
+      var timer = setTimeout(function() { controller.abort(); }, timeoutMs || 1500);
       return fetch(_accelBase + '/healthz', {
         mode: 'cors',
         cache: 'no-store',
         signal: controller.signal,
+        // Chrome 142+ / Edge 143+ 的 Local Network Access：公网域名解析到私网
+        // 地址时必须显式声明目标地址空间，否则会被当作 unknown 地址空间直接
+        // 拒绝，而且不会弹出授权提示。其它浏览器会忽略这个非标准选项。
+        targetAddressSpace: 'local',
       }).then(function(resp) {
         clearTimeout(timer);
         if (!resp.ok) return false;
@@ -849,11 +856,30 @@
       _accelBase = cached.base;
       _accelAvailable = true;
     }
-    return probeAccelerator(false).then(function(ok) {
-      return !!ok;
+    // 不在页面加载时探测：Chrome/Edge 的本地网络授权需要用户手势，加载时探测
+    // 只会被静默拒绝并把结果缓存成“不可用”。首次点击下载时再探测。
+    return loadAcceleratorConfig().then(function(config) {
+      if (!config || !config.enabled || !_accelBase) _accelAvailable = false;
+      return _accelAvailable;
     }, function() {
+      _accelAvailable = false;
       return false;
     });
+  }
+
+  // 下载点击时调用：此时有用户手势，浏览器才能弹出“本地网络访问”授权提示。
+  function ensureAccelerator() {
+    if (_accelAvailable) return Promise.resolve(true);
+    if (!_accelSecureContext()) return Promise.resolve(false);
+    if (_accelProbePromise) return _accelProbePromise;
+    _accelProbePromise = probeAccelerator(true, _ACCEL_PROBE_TIMEOUT).then(function(ok) {
+      _accelProbePromise = null;
+      return !!ok;
+    }, function() {
+      _accelProbePromise = null;
+      return false;
+    });
+    return _accelProbePromise;
   }
 
   function isAcceleratorAvailable() {
@@ -867,7 +893,7 @@
 
   window.BnuAccelerator = {
     init: initAccelerator,
-    refresh: function() { return probeAccelerator(true); },
+    refresh: function() { return probeAccelerator(true, _ACCEL_PROBE_TIMEOUT); },
     isAvailable: isAcceleratorAvailable,
     forget: forgetAccelerator,
   };
@@ -930,7 +956,8 @@
     if (!token) { showLoginModal(); return; }
 
     // 校内可用时优先走校内票据；失败/文件不在校内时回退普通下载。
-    if (isAcceleratorAvailable()) {
+    // 首次点击时才探测：本地网络授权提示需要用户手势。
+    if (await ensureAccelerator()) {
       try {
         var ticket = await api('/api/files/' + fileId + '/accelerate-ticket/', { method: 'POST' });
         if (ticket && ticket.url) {
